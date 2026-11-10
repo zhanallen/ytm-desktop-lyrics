@@ -579,6 +579,11 @@ pub fn capture_desktop_background_bytes(x: i32, y: i32, width: i32, height: i32,
         return vec![0x00];
     }
 
+    // A forced refresh must always yield a frame, so drop the DXGI content-dedupe state first.
+    if force_refresh {
+        dxgi_capture::forget_last_dxgi_frame();
+    }
+
     // 1. Try DXGI hardware capture (protected by 60s cooldown latch)
     match dxgi_capture::capture_dxgi(x, y, width, height) {
         dxgi_capture::DxgiCaptureResult::Unchanged => {

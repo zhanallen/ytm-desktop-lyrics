@@ -158,11 +158,48 @@ impl DxgiOutputSession {
 }
 
 /**
+ * Identity of the last frame actually delivered by the DXGI path: capture geometry plus a hash of the
+ * pixel payload. Used to suppress frames whose content did not change (see `capture_frame`).
+ */
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DxgiFrameKey {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    tex_w: u16,
+    tex_h: u16,
+    content_hash: u64,
+}
+
+/**
  * Multi-Monitor, Multi-GPU DXGI Desktop Duplication Engine.
  * Manages an array of DxgiOutputSessions and routes captures dynamically based on window coordinates.
  */
 pub struct DxgiCapture {
     sessions: Vec<DxgiOutputSession>,
+    /// Last frame returned as `Captured`; `None` forces the next capture through (e.g. on forced refresh).
+    last_frame: Option<DxgiFrameKey>,
+}
+
+/**
+ * 64-bit FNV-1a-style hash over the whole pixel payload, consumed 8 bytes at a time.
+ * Every step is a bijection of the running state, so any single changed word always changes the result;
+ * this lets a full-frame comparison stay cheap (~0.1 ms for a 735 KB frame) without sampling gaps.
+ */
+pub(crate) fn frame_content_hash(bytes: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap_or([0u8; 8]));
+        hash = (hash ^ word).wrapping_mul(FNV_PRIME);
+    }
+    for &byte in chunks.remainder() {
+        hash = (hash ^ byte as u64).wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -256,7 +293,12 @@ impl DxgiCapture {
             return Err(windows::core::Error::from_hresult(windows::core::HRESULT(-1)));
         }
 
-        Ok(Self { sessions })
+        Ok(Self { sessions, last_frame: None })
+    }
+
+    /// Forgets the last delivered frame so the next capture is returned even if its content is identical.
+    pub fn forget_last_frame(&mut self) {
+        self.last_frame = None;
     }
 
     pub fn capture_frame(
@@ -450,7 +492,8 @@ impl DxgiCapture {
             (down_w as u16, down_h as u16, 32usize + down_w * down_h * 4)
         };
 
-        let copy_ok = if let Ok(mut buf) = GLOBAL_PERSISTENT_BUFFER.lock() {
+        // Copies pixels into the shared buffer and returns the content hash of the copied payload.
+        let content_hash = if let Ok(mut buf) = GLOBAL_PERSISTENT_BUFFER.lock() {
             if buf.len() < total_len {
                 buf.resize(total_len, 0);
             }
@@ -530,9 +573,9 @@ impl DxgiCapture {
                     }
                 }
             }
-            true
+            Some(frame_content_hash(&buf[32..total_len]))
         } else {
-            false
+            None
         };
 
         drop(map_guard);
@@ -540,9 +583,29 @@ impl DxgiCapture {
         drop(res);
         guard.release();
 
-        if !copy_ok {
-            return DxgiCaptureResult::Failed;
+        let content_hash = match content_hash {
+            Some(h) => h,
+            None => return DxgiCaptureResult::Failed,
+        };
+
+        // Content dedupe: the widget's own WebGL redraw makes DWM report its area as dirty, even though the
+        // window itself is excluded from capture (WDA_EXCLUDEFROMCAPTURE). Without this check every pushed
+        // frame triggers a redraw, which triggers another "dirty" capture: a self-sustaining ~28 FPS loop on a
+        // fully static desktop (measured ~50% of one core). Identical pixels at identical geometry are
+        // therefore reported as Unchanged so nothing is sent and the loop never starts.
+        let key = DxgiFrameKey {
+            x,
+            y,
+            width: clamped_w,
+            height: clamped_h,
+            tex_w,
+            tex_h,
+            content_hash,
+        };
+        if self.last_frame == Some(key) {
+            return DxgiCaptureResult::Unchanged;
         }
+        self.last_frame = Some(key);
         DxgiCaptureResult::Captured(total_len)
     }
 }
@@ -604,9 +667,34 @@ pub fn capture_dxgi(x: i32, y: i32, width: i32, height: i32) -> DxgiCaptureResul
     }
 }
 
+/**
+ * Clears the DXGI content-dedupe state so the next DXGI capture is delivered even if unchanged.
+ * Called on forced refreshes (new glass connection, window moved) where the frontend needs a frame.
+ */
+pub fn forget_last_dxgi_frame() {
+    if let Ok(mut guard) = DXGI_CAPTURE.lock() {
+        if let Some(capture) = guard.as_mut() {
+            capture.forget_last_frame();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Guards the dedupe in `capture_frame`: identical payloads must hash equal and any single
+    /// changed byte (including in the non-8-byte tail) must change the hash.
+    #[test]
+    fn frame_content_hash_detects_any_single_byte_change() {
+        let base = vec![0x5au8; 4 * 1000 + 3];
+        assert_eq!(frame_content_hash(&base), frame_content_hash(&base.clone()));
+        for idx in [0usize, 7, 8, 2001, 3999, base.len() - 1] {
+            let mut changed = base.clone();
+            changed[idx] ^= 0x80;
+            assert_ne!(frame_content_hash(&base), frame_content_hash(&changed), "byte {idx}");
+        }
+    }
 
     #[test]
     fn test_dxgi_runtime() {

@@ -799,6 +799,12 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
       };
 
       const syncCurrentWatchRect = () => {
+        // While hidden or minimized, keep the backend idle (width 0) even if a move event or a
+        // WebSocket reconnect asks to re-sync; minimizing itself emits a move to (-32000, -32000).
+        if (document.hidden || isWindowMinimized) {
+          sendWatchRect(currentPosRef.current.x, currentPosRef.current.y, 0, 0);
+          return;
+        }
         const dpr = window.devicePixelRatio || 1;
         const physW = Math.max(Math.round((canvas.clientWidth || 300) * dpr), 1);
         const physH = Math.max(Math.round((canvas.clientHeight || 200) * dpr), 1);
@@ -840,6 +846,9 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
               return;
             }
             isWsConnected = true;
+            // The backend now pushes frames, so the invoke-polling fallback loop is no longer needed.
+            // Stopping it avoids a requestAnimationFrame wakeup on every display refresh (measured ~60/s idle).
+            stopCaptureLoop();
             try {
               const pos = await getCurrentWindow().outerPosition();
               if (pos && (pos.x !== 0 || pos.y !== 0)) {
@@ -874,6 +883,8 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           ws.onclose = () => {
             isWsConnected = false;
             glassWs = null;
+            // Push stream is gone: resume invoke polling until the WebSocket reconnects.
+            startCaptureLoop();
             if (isCurrentGLActive && isMounted && !isContextLost) {
               setTimeout(() => {
                 if (isCurrentGLActive && isMounted && !isContextLost && !glassWs) {
@@ -976,7 +987,8 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
 
       // High-precision VSync-aligned requestAnimationFrame capture scheduler (Adaptive 20 FPS -> 5 FPS)
       const runPrecisionCaptureLoop = (now: number) => {
-        if (!isRunning || !isMounted || isContextLost || document.hidden || isWindowMinimized) {
+        // Fallback polling only: exit while the WebSocket push stream is connected (ws.onclose restarts it).
+        if (!isRunning || !isMounted || isContextLost || document.hidden || isWindowMinimized || isWsConnected) {
           captureRafId = null;
           return;
         }
@@ -1019,7 +1031,7 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
       };
 
       const startCaptureLoop = () => {
-        if (!captureRafId && isRunning && isMounted && !isContextLost && !document.hidden && !isWindowMinimized) {
+        if (!captureRafId && !isWsConnected && isRunning && isMounted && !isContextLost && !document.hidden && !isWindowMinimized) {
           lastCaptureTime = performance.now();
           captureRafId = requestAnimationFrame(runPrecisionCaptureLoop);
         }
@@ -1160,8 +1172,11 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           }
         }
 
+        // isMovingRef is deliberately NOT part of this condition: it is only reset in the static branch below,
+        // so including it made any move/resize without a drag-ended event (minimize/restore, programmatic
+        // resize_physical_window when toggling lyrics) keep this loop rendering at display rate forever.
+        // Recent moves are covered by the 150 ms lastMovedTimeRef window instead.
         const isMoving =
-          isMovingRef.current ||
           isDraggingRef.current ||
           now - lastMovedTimeRef.current < 150 ||
           isTransitioning;
@@ -1217,8 +1232,13 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         if (isSuspended) {
           stopLoop();
           stopCaptureLoop();
+          // Tell the backend push thread to idle (it sleeps while the watch width is 0); otherwise it keeps
+          // capturing and sending ~0.7 MB frames that a hidden widget just discards.
+          sendWatchRect(currentPosRef.current.x, currentPosRef.current.y, 0, 0);
           memoryManager.triggerProactiveGc('periodic-idle');
         } else {
+          // Re-arm the push stream with the real window size; DXGI accumulates changes made while hidden.
+          syncCurrentWatchRect();
           wakeRenderLoop();
           startCaptureLoop();
         }

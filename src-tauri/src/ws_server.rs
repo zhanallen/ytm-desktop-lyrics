@@ -292,11 +292,19 @@ pub async fn start_ws_server(app_handle: AppHandle) {
                             let bytes = crate::capture_desktop_background_bytes(rect.x, rect.y, rect.w, rect.h, is_force);
                             if bytes.len() > 32 {
                                 static_count = 0;
-                                let _ = push_tx.try_send(bytes);
+                                let delivered = push_tx.try_send(bytes).is_ok();
                                 if let Ok(mut g) = watch_rect_push.lock() {
-                                    g.last_sent_x = rect.x;
-                                    g.last_sent_y = rect.y;
-                                    g.force_refresh = false;
+                                    if delivered {
+                                        g.last_sent_x = rect.x;
+                                        g.last_sent_y = rect.y;
+                                        g.force_refresh = false;
+                                    } else {
+                                        // Frame dropped (channel full while the WebView is busy, or closing).
+                                        // The capture layer has already recorded it as delivered (content dedupe),
+                                        // and on a static desktop DXGI reports no dirty rects, so nothing would ever
+                                        // resend it. Force the next iteration to capture and push a fresh frame.
+                                        g.force_refresh = true;
+                                    }
                                 }
                                 // Dynamic active screen: paced at ~35.7 FPS (28ms) to cut ArrayBuffer allocation rate by 75%
                                 std::thread::sleep(std::time::Duration::from_millis(28));
