@@ -3,7 +3,7 @@
  * High-performance hardware desktop capture using DirectX Graphics Infrastructure (DXGI 1.2+).
  * Multi-GPU / Multi-Monitor Session Pool with dynamic spatial routing,
  * dirty-rectangle spatial filtering, 0.5x stride downsampling,
- * and zero-waiting non-blocking frame acquisition.
+ * and frame acquisition that either polls or blocks until the watched rect changes.
  */
 
 use std::sync::Mutex;
@@ -21,16 +21,75 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    IDXGIResource, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT,
 };
 use crate::GLOBAL_PERSISTENT_BUFFER;
 
+/**
+ * Reads the frame's change list (move rects, then dirty rects) and reports whether any of it overlaps the
+ * given output-local rect. Returns None if the list cannot be read.
+ *
+ * The buffer is sized from `TotalMetadataBufferSize`. Asking DXGI for the required size with an empty
+ * buffer did not work here: it reported zero rects even when the frame had some, so every frame was
+ * treated as touching the rect and was read back for nothing.
+ */
+fn frame_touches_rect(
+    dupl: &IDXGIOutputDuplication,
+    metadata_bytes: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> Option<bool> {
+    let overlaps = |r: &RECT| r.left < right && r.right > left && r.top < bottom && r.bottom > top;
+
+    // u32 storage keeps the buffer aligned for RECT and DXGI_OUTDUPL_MOVE_RECT (both made of 32-bit fields).
+    const _: () = assert!(
+        std::mem::align_of::<RECT>() <= std::mem::align_of::<u32>()
+            && std::mem::align_of::<DXGI_OUTDUPL_MOVE_RECT>() <= std::mem::align_of::<u32>()
+    );
+    let mut buf = vec![0u32; (metadata_bytes as usize).div_ceil(4)];
+
+    let mut move_bytes: u32 = 0;
+    unsafe {
+        dupl.GetFrameMoveRects(
+            metadata_bytes,
+            buf.as_mut_ptr() as *mut DXGI_OUTDUPL_MOVE_RECT,
+            &mut move_bytes,
+        )
+        .ok()?;
+    }
+    // Counts are clamped to the buffer so the slices below stay in bounds whatever DXGI reports.
+    let buf_bytes = buf.len() * 4;
+    let move_count = (move_bytes as usize).min(buf_bytes) / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
+    let moves = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr() as *const DXGI_OUTDUPL_MOVE_RECT, move_count)
+    };
+    // A move changes its destination; the area it left behind is reported as a dirty rect.
+    if moves.iter().any(|m| overlaps(&m.DestinationRect)) {
+        return Some(true);
+    }
+
+    let mut dirty_bytes: u32 = 0;
+    unsafe {
+        dupl.GetFrameDirtyRects(metadata_bytes, buf.as_mut_ptr() as *mut RECT, &mut dirty_bytes)
+            .ok()?;
+    }
+    let dirty_count = (dirty_bytes as usize).min(buf_bytes) / std::mem::size_of::<RECT>();
+    let dirty = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const RECT, dirty_count) };
+    Some(dirty.iter().any(overlaps))
+}
+
+/// Pause after a desktop frame that did not touch the watched rect, before waiting for the next one.
+const UNRELATED_FRAME_PAUSE: std::time::Duration = std::time::Duration::from_millis(33);
+
 /** Result of DXGI Desktop Capture Attempt */
 pub enum DxgiCaptureResult {
-    /// Desktop has no updates or dirty rects do not intersect with lyrics window (0% copy overhead)
+    /// Nothing to deliver: no desktop update touched the watched rect, the pixels read back are identical to
+    /// the last delivered frame, or (zero-wait polls only) another capture was in progress.
     Unchanged,
-    /// Frame pixels successfully captured and written to PERSISTENT_BUFFER
-    Captured(usize),
+    /// Frame pixels successfully captured and cloned out while holding the scratch buffer lock.
+    Captured(Vec<u8>),
     /// Window is outside the primary DXGI Output bounds (e.g. on secondary monitor or spanning monitors).
     /// Triggers GDI fallback without destroying the D3D11 device or triggering cooldown.
     OutOfBounds,
@@ -296,17 +355,18 @@ impl DxgiCapture {
         Ok(Self { sessions, last_frame: None })
     }
 
-    /// Forgets the last delivered frame so the next capture is returned even if its content is identical.
-    pub fn forget_last_frame(&mut self) {
-        self.last_frame = None;
-    }
-
+    /// Captures the watched rect if the desktop changed there.
+    ///
+    /// `wait` is how long to block for a relevant desktop update when none is pending. With a zero wait this
+    /// is a plain poll. With a non-zero wait the call returns as soon as DWM presents a frame that touches
+    /// the rect, so the caller does not have to poll on a timer and pay up to one poll period of latency.
     pub fn capture_frame(
         &mut self,
         x: i32,
         y: i32,
         width: i32,
         height: i32,
+        wait: std::time::Duration,
     ) -> DxgiCaptureResult {
         if width <= 0 || height <= 0 {
             return DxgiCaptureResult::Failed;
@@ -349,67 +409,77 @@ impl DxgiCapture {
         let local_r = (win_r - session.desktop_rect.left) as u32;
         let local_b = (win_b - session.desktop_rect.top) as u32;
 
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut desktop_resource: Option<IDXGIResource> = None;
+        // 4. Acquire the next desktop frame that touches the watched rect.
+        // Frames that only changed other parts of the screen (or only moved the mouse pointer) are released
+        // and the wait continues until `deadline`. DXGI accumulates dirty rects per acquired frame, so
+        // checking every frame here does not miss an update inside this caller's rect. (A caller polling a
+        // different rect could release a frame this one needed; the capture command covers that by
+        // requesting a forced refresh, see GLASS_FORCE_REFRESH.)
+        let deadline = std::time::Instant::now() + wait;
+        let (guard, desktop_resource) = loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                // u32::MAX means "wait forever" to DXGI, so stay below it.
+                .min((u32::MAX - 1) as u128) as u32;
 
-        // 4. Acquire next desktop frame with non-blocking 0ms wait timeout
-        let acquire_res = unsafe {
-            session
-                .dupl
-                .AcquireNextFrame(0, &mut frame_info, &mut desktop_resource)
-        };
-
-        match acquire_res {
-            Ok(()) => {}
-            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                return DxgiCaptureResult::Unchanged;
-            }
-            Err(_) => {
-                return DxgiCaptureResult::Failed;
-            }
-        }
-
-        let guard = FrameGuard::new(&session.dupl);
-
-        // 5. Query Dirty Rectangles (evaluated in output-local space)
-        let mut dirty_rects_bytes: u32 = 0;
-        let _ = unsafe {
-            session
-                .dupl
-                .GetFrameDirtyRects(0, core::ptr::null_mut(), &mut dirty_rects_bytes)
-        };
-        let count = (dirty_rects_bytes as usize) / std::mem::size_of::<RECT>();
-
-        if count > 0 {
-            let mut dirty_rects = vec![RECT::default(); count];
-            let _ = unsafe {
-                session.dupl.GetFrameDirtyRects(
-                    dirty_rects_bytes,
-                    dirty_rects.as_mut_ptr(),
-                    &mut dirty_rects_bytes,
-                )
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut desktop_resource: Option<IDXGIResource> = None;
+            let acquire_res = unsafe {
+                session
+                    .dupl
+                    .AcquireNextFrame(remaining_ms, &mut frame_info, &mut desktop_resource)
             };
 
-            let mut intersects = false;
-            for rect in &dirty_rects {
-                if rect.left < local_r as i32
-                    && rect.right > local_l as i32
-                    && rect.top < local_b as i32
-                    && rect.bottom > local_t as i32
-                {
-                    intersects = true;
-                    break;
+            match acquire_res {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    return DxgiCaptureResult::Unchanged;
+                }
+                Err(_) => {
+                    return DxgiCaptureResult::Failed;
                 }
             }
 
-            if !intersects {
-                guard.release();
+            let guard = FrameGuard::new(&session.dupl);
+
+            // 5. Decide whether this frame changed anything inside the watched rect (output-local space).
+            let relevant = if frame_info.LastPresentTime == 0 {
+                // No new desktop image: a pointer-only update.
+                false
+            } else if frame_info.TotalMetadataBufferSize == 0 {
+                // Image updated but no change list: assume it may touch the rect.
+                true
+            } else {
+                // If the change list cannot be read, capture anyway rather than risk missing an update.
+                frame_touches_rect(
+                    &session.dupl,
+                    frame_info.TotalMetadataBufferSize,
+                    local_l as i32,
+                    local_t as i32,
+                    local_r as i32,
+                    local_b as i32,
+                )
+                .unwrap_or(true)
+            };
+
+            if relevant {
+                break (guard, desktop_resource);
+            }
+
+            // Release the acquired IDXGIResource before calling ReleaseFrame() per DXGI Desktop Duplication rules.
+            drop(desktop_resource);
+            guard.release();
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 return DxgiCaptureResult::Unchanged;
             }
-        } else if frame_info.LastPresentTime == 0 {
-            guard.release();
-            return DxgiCaptureResult::Unchanged;
-        }
+            // Something else on screen is updating (video, scrolling, a moving pointer). Waking for every
+            // such frame cost ~3% of a core at 60 fps, so pause briefly before looking again (measured
+            // ~40 wakeups/s in deep idle, CPU not measurable). Updates that arrive meanwhile are
+            // accumulated by DXGI, so a change inside the rect is still seen, at most this much later.
+            std::thread::sleep(UNRELATED_FRAME_PAUSE.min(deadline - now));
+        };
 
         // 6. Copy window subresource region
         let res = match desktop_resource {
@@ -423,6 +493,7 @@ impl DxgiCapture {
         let desktop_tex: ID3D11Texture2D = match res.cast() {
             Ok(t) => t,
             Err(_) => {
+                drop(res);
                 guard.release();
                 return DxgiCaptureResult::Failed;
             }
@@ -434,6 +505,8 @@ impl DxgiCapture {
         let cap_h = (clamped_h + padding * 2) as u32;
 
         if session.ensure_staging_texture(cap_w, cap_h).is_err() {
+            drop(desktop_tex);
+            drop(res);
             guard.release();
             return DxgiCaptureResult::Failed;
         }
@@ -492,8 +565,9 @@ impl DxgiCapture {
             (down_w as u16, down_h as u16, 32usize + down_w * down_h * 4)
         };
 
-        // Copies pixels into the shared buffer and returns the content hash of the copied payload.
-        let content_hash = if let Ok(mut buf) = GLOBAL_PERSISTENT_BUFFER.lock() {
+        // Copies pixels into the shared scratch buffer, dedupes against the previous frame, and clones
+        // out owned bytes while still holding the lock so a concurrent capture cannot overwrite the payload.
+        let outcome = if let Ok(mut buf) = GLOBAL_PERSISTENT_BUFFER.lock() {
             if buf.len() < total_len {
                 buf.resize(total_len, 0);
             }
@@ -524,93 +598,99 @@ impl DxgiCapture {
             let src_ptr = mapped.pData as *const u8;
             let row_pitch = mapped.RowPitch as usize;
 
-            if is_native {
+            let copied_ok = if is_native {
                 let tw = tex_w as usize;
                 let th = tex_h as usize;
                 if th > session.staging_h as usize || tw * 4 > row_pitch {
-                    drop(map_guard);
-                    guard.release();
-                    return DxgiCaptureResult::Failed;
-                }
-
-                let dst_ptr = buf[32..total_len].as_mut_ptr();
-                let row_bytes = tw * 4;
-                unsafe {
-                    for r in 0..th {
-                        let src_row = src_ptr.add(r * row_pitch);
-                        let dst_row = dst_ptr.add(r * row_bytes);
-                        std::ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
+                    false
+                } else {
+                    let dst_ptr = buf[32..total_len].as_mut_ptr();
+                    let row_bytes = tw * 4;
+                    unsafe {
+                        for r in 0..th {
+                            let src_row = src_ptr.add(r * row_pitch);
+                            let dst_row = dst_ptr.add(r * row_bytes);
+                            std::ptr::copy_nonoverlapping(src_row, dst_row, row_bytes);
+                        }
                     }
+                    true
                 }
             } else {
                 let down_w = tex_w as usize;
                 let down_h = tex_h as usize;
                 if (down_h * 2) > session.staging_h as usize || (down_w * 2) * 4 > row_pitch {
-                    drop(map_guard);
-                    guard.release();
-                    return DxgiCaptureResult::Failed;
-                }
+                    false
+                } else {
+                    let dst_ptr = buf[32..total_len].as_mut_ptr() as *mut u32;
 
-                let dst_ptr = buf[32..total_len].as_mut_ptr() as *mut u32;
+                    #[cfg(target_arch = "x86_64")]
+                    let has_avx2 = is_x86_feature_detected!("avx2");
+                    #[cfg(not(target_arch = "x86_64"))]
+                    let has_avx2 = false;
 
-                #[cfg(target_arch = "x86_64")]
-                let has_avx2 = is_x86_feature_detected!("avx2");
-                #[cfg(not(target_arch = "x86_64"))]
-                let has_avx2 = false;
-
-                unsafe {
-                    for r in 0..down_h {
-                        let src_row = src_ptr.add(r * 2 * row_pitch) as *const u32;
-                        let dst_row = dst_ptr.add(r * down_w);
-                        #[cfg(target_arch = "x86_64")]
-                        if has_avx2 {
-                            downsample_row_avx2(src_row, dst_row, down_w);
-                            continue;
-                        }
-                        for c in 0..down_w {
-                            *dst_row.add(c) = *src_row.add(c * 2);
+                    unsafe {
+                        for r in 0..down_h {
+                            let src_row = src_ptr.add(r * 2 * row_pitch) as *const u32;
+                            let dst_row = dst_ptr.add(r * down_w);
+                            #[cfg(target_arch = "x86_64")]
+                            if has_avx2 {
+                                downsample_row_avx2(src_row, dst_row, down_w);
+                                continue;
+                            }
+                            for c in 0..down_w {
+                                *dst_row.add(c) = *src_row.add(c * 2);
+                            }
                         }
                     }
+                    true
+                }
+            };
+
+            if !copied_ok {
+                DxgiCaptureResult::Failed
+            } else {
+                // Content dedupe: the widget's own WebGL redraw makes DWM report its area as dirty, even though the
+                // window itself is excluded from capture (WDA_EXCLUDEFROMCAPTURE). Without this check every pushed
+                // frame triggers a redraw, which triggers another "dirty" capture: a self-sustaining ~28 FPS loop on a
+                // fully static desktop (measured ~50% of one core). Identical pixels at identical geometry are
+                // therefore reported as Unchanged so nothing is sent and the loop never starts.
+                let content_hash = frame_content_hash(&buf[32..total_len]);
+                let key = DxgiFrameKey {
+                    x,
+                    y,
+                    width: clamped_w,
+                    height: clamped_h,
+                    tex_w,
+                    tex_h,
+                    content_hash,
+                };
+                if FORGET_LAST_FRAME.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    self.last_frame = None;
+                }
+                if self.last_frame == Some(key) {
+                    DxgiCaptureResult::Unchanged
+                } else {
+                    self.last_frame = Some(key);
+                    DxgiCaptureResult::Captured(buf[0..total_len].to_vec())
                 }
             }
-            Some(frame_content_hash(&buf[32..total_len]))
         } else {
-            None
+            DxgiCaptureResult::Failed
         };
 
+        // Release mapped texture and acquired desktop resource before ReleaseFrame() on every path.
         drop(map_guard);
         drop(desktop_tex);
         drop(res);
         guard.release();
 
-        let content_hash = match content_hash {
-            Some(h) => h,
-            None => return DxgiCaptureResult::Failed,
-        };
-
-        // Content dedupe: the widget's own WebGL redraw makes DWM report its area as dirty, even though the
-        // window itself is excluded from capture (WDA_EXCLUDEFROMCAPTURE). Without this check every pushed
-        // frame triggers a redraw, which triggers another "dirty" capture: a self-sustaining ~28 FPS loop on a
-        // fully static desktop (measured ~50% of one core). Identical pixels at identical geometry are
-        // therefore reported as Unchanged so nothing is sent and the loop never starts.
-        let key = DxgiFrameKey {
-            x,
-            y,
-            width: clamped_w,
-            height: clamped_h,
-            tex_w,
-            tex_h,
-            content_hash,
-        };
-        if self.last_frame == Some(key) {
-            return DxgiCaptureResult::Unchanged;
-        }
-        self.last_frame = Some(key);
-        DxgiCaptureResult::Captured(total_len)
+        outcome
     }
 }
 
 static DXGI_CAPTURE: Mutex<Option<DxgiCapture>> = Mutex::new(None);
+/// Set by `forget_last_dxgi_frame`; the next capture that reaches the content dedupe skips it once.
+static FORGET_LAST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAST_DXGI_FAIL: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 const DXGI_FAIL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -619,18 +699,30 @@ const DXGI_FAIL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(2
  * Automatically handles initialization, error reset, and RAII cleanup.
  * Includes a 2-second cooldown latch upon failure to prevent churn.
  */
-pub fn capture_dxgi(x: i32, y: i32, width: i32, height: i32) -> DxgiCaptureResult {
+pub fn capture_dxgi(x: i32, y: i32, width: i32, height: i32, wait: std::time::Duration) -> DxgiCaptureResult {
     if width <= 0 || height <= 0 {
         return DxgiCaptureResult::Failed;
     }
 
-    let mut guard = match DXGI_CAPTURE.lock() {
-        Ok(g) => g,
-        Err(_) => return DxgiCaptureResult::Failed,
+    let mut guard = if wait.is_zero() {
+        // A poll must never queue behind the glass push thread, which holds this lock while it blocks
+        // waiting for the next desktop frame (up to 100 ms, back to back on a static desktop). Pollers can
+        // be on the UI thread (the capture command after a drag), so a busy lock is reported as "no
+        // change": the push thread is already watching the desktop, and a forced caller falls back to GDI.
+        match DXGI_CAPTURE.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::WouldBlock) => return DxgiCaptureResult::Unchanged,
+            Err(std::sync::TryLockError::Poisoned(_)) => return DxgiCaptureResult::Failed,
+        }
+    } else {
+        match DXGI_CAPTURE.lock() {
+            Ok(g) => g,
+            Err(_) => return DxgiCaptureResult::Failed,
+        }
     };
 
     if guard.is_none() {
-        // Cooldown latch: Do not retry if failed within the last 60 seconds
+        // Cooldown latch: do not retry within DXGI_FAIL_COOLDOWN of the last failure
         if let Ok(mut fail_guard) = LAST_DXGI_FAIL.lock() {
             if let Some(last_time) = *fail_guard {
                 if last_time.elapsed() < DXGI_FAIL_COOLDOWN {
@@ -654,7 +746,7 @@ pub fn capture_dxgi(x: i32, y: i32, width: i32, height: i32) -> DxgiCaptureResul
     }
 
     let capture = guard.as_mut().unwrap();
-    match capture.capture_frame(x, y, width, height) {
+    match capture.capture_frame(x, y, width, height, wait) {
         DxgiCaptureResult::Failed => {
             *guard = None;
             if let Ok(mut fail_guard) = LAST_DXGI_FAIL.lock() {
@@ -672,11 +764,17 @@ pub fn capture_dxgi(x: i32, y: i32, width: i32, height: i32) -> DxgiCaptureResul
  * Called on forced refreshes (new glass connection, window moved) where the frontend needs a frame.
  */
 pub fn forget_last_dxgi_frame() {
-    if let Ok(mut guard) = DXGI_CAPTURE.lock() {
-        if let Some(capture) = guard.as_mut() {
-            capture.forget_last_frame();
-        }
-    }
+    // A flag rather than taking DXGI_CAPTURE: the push thread may hold that lock for a whole blocking wait,
+    // and the request must also reach a capture that is already waiting. It is applied at the dedupe check.
+    FORGET_LAST_FRAME.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/**
+ * Disarms a pending forced DXGI dedupe bypass after an alternate path (such as forced GDI fallback)
+ * already delivered the frame, avoiding one redundant DXGI push on the next redraw.
+ */
+pub fn clear_forget_last_dxgi_frame() {
+    FORGET_LAST_FRAME.store(false, std::sync::atomic::Ordering::Release);
 }
 
 #[cfg(test)]
@@ -759,13 +857,13 @@ mod tests {
 
         println!("\nCalling capture_dxgi 10 times:");
         for i in 1..=10 {
-            let res = capture_dxgi(100, 100, 400, 300);
+            let res = capture_dxgi(100, 100, 400, 300, std::time::Duration::ZERO);
             match res {
                 DxgiCaptureResult::Unchanged => {
                     println!("[Iteration {:02}] Result: Unchanged (Dirty rects skipped / 0% overhead)", i);
                 }
-                DxgiCaptureResult::Captured(len) => {
-                    println!("[Iteration {:02}] Result: Captured({} bytes)", i, len);
+                DxgiCaptureResult::Captured(bytes) => {
+                    println!("[Iteration {:02}] Result: Captured({} bytes)", i, bytes.len());
                 }
                 DxgiCaptureResult::OutOfBounds => {
                     println!("[Iteration {:02}] Result: OutOfBounds (Window outside primary monitor)", i);
@@ -779,9 +877,9 @@ mod tests {
         println!("\nTesting GDI DIBSection fallback with 64-bit sampling hash:");
         let gdi_res1 = crate::capture_desktop_background_gdi_native(100, 100, 400, 300, false);
         match gdi_res1 {
-            crate::GdiCaptureResult::Captured(len) => {
-                println!("  Call 1 (initial capture): Captured {} bytes", len);
-                assert!(len > 0);
+            crate::GdiCaptureResult::Captured(bytes) => {
+                println!("  Call 1 (initial capture): Captured {} bytes", bytes.len());
+                assert!(!bytes.is_empty());
 
                 let gdi_res2 = crate::capture_desktop_background_gdi_native(100, 100, 400, 300, false);
                 match gdi_res2 {

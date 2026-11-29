@@ -32,7 +32,16 @@ pub static IS_NATIVE_CAPTURE_QUALITY: std::sync::atomic::AtomicBool = std::sync:
 #[tauri::command]
 fn set_capture_quality(is_native: bool) {
     IS_NATIVE_CAPTURE_QUALITY.store(is_native, std::sync::atomic::Ordering::SeqCst);
+    // The new texture size only reaches the frontend with a new frame, and frames are now captured only
+    // when the desktop behind the widget changes, so ask for one explicitly.
+    GLASS_FORCE_REFRESH.store(true, std::sync::atomic::Ordering::Release);
 }
+
+/**
+ * Asks the glass push thread (ws_server.rs) to capture and push one frame even if nothing changed.
+ * Used where a fresh frame is needed but no watch-rect change announces it.
+ */
+pub static GLASS_FORCE_REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /**
  * State struct storing handles to System Tray Context Menu Items.
@@ -250,7 +259,7 @@ impl Drop for GdiCapturePool {
 #[cfg(target_os = "windows")]
 pub enum GdiCaptureResult {
     Unchanged,
-    Captured(usize),
+    Captured(Vec<u8>),
     Failed,
 }
 
@@ -521,14 +530,9 @@ pub fn capture_desktop_background_gdi_native(x: i32, y: i32, width: i32, height:
             return GdiCaptureResult::Unchanged;
         }
 
-        let mut buf_guard = match GLOBAL_PERSISTENT_BUFFER.lock() {
-            Ok(b) => b,
-            Err(_) => return GdiCaptureResult::Failed,
-        };
-
-        if buf_guard.len() < total_len {
-            buf_guard.resize(total_len, 0);
-        }
+        // Write directly into an owned frame buffer to avoid lock contention or TOCTOU overwrites
+        // with concurrent DXGI captures sharing GLOBAL_PERSISTENT_BUFFER.
+        let mut out = vec![0u8; total_len];
 
         let w_bytes = (clamped_w as u32).to_le_bytes();
         let h_bytes = (clamped_h as u32).to_le_bytes();
@@ -543,17 +547,17 @@ pub fn capture_desktop_background_gdi_native(x: i32, y: i32, width: i32, height:
         let tex_w_bytes = tex_w.to_le_bytes();
         let tex_h_bytes = tex_h.to_le_bytes();
 
-        buf_guard[0..4].copy_from_slice(&w_bytes);
-        buf_guard[4..8].copy_from_slice(&h_bytes);
-        buf_guard[8..12].copy_from_slice(&x_bytes);
-        buf_guard[12..16].copy_from_slice(&y_bytes);
-        buf_guard[16..20].copy_from_slice(&pad_bytes);
-        buf_guard[20..28].copy_from_slice(&ts_bytes);
-        buf_guard[28..30].copy_from_slice(&tex_w_bytes);
-        buf_guard[30..32].copy_from_slice(&tex_h_bytes);
+        out[0..4].copy_from_slice(&w_bytes);
+        out[4..8].copy_from_slice(&h_bytes);
+        out[8..12].copy_from_slice(&x_bytes);
+        out[12..16].copy_from_slice(&y_bytes);
+        out[16..20].copy_from_slice(&pad_bytes);
+        out[20..28].copy_from_slice(&ts_bytes);
+        out[28..30].copy_from_slice(&tex_w_bytes);
+        out[30..32].copy_from_slice(&tex_h_bytes);
 
         let dst_stride = (tex_w as usize) * 4;
-        let dst_ptr = buf_guard[32..total_len].as_mut_ptr();
+        let dst_ptr = out[32..total_len].as_mut_ptr();
 
         for r in 0..h {
             let src_row = src_ptr.add(r * src_stride);
@@ -561,7 +565,7 @@ pub fn capture_desktop_background_gdi_native(x: i32, y: i32, width: i32, height:
             std::ptr::copy_nonoverlapping(src_row, dst_row, dst_stride);
         }
 
-        GdiCaptureResult::Captured(total_len)
+        GdiCaptureResult::Captured(out)
     }
 }
 
@@ -569,8 +573,26 @@ pub fn capture_desktop_background_gdi_native(x: i32, y: i32, width: i32, height:
  * Captures native desktop background pixels as raw byte vector for zero-copy streaming.
  * Returns 1-byte [0x00] signal if window is moving or background is unchanged.
  */
-#[cfg(target_os = "windows")]
 pub fn capture_desktop_background_bytes(x: i32, y: i32, width: i32, height: i32, force_refresh: bool) -> Vec<u8> {
+    capture_desktop_background_bytes_waiting(x, y, width, height, force_refresh, std::time::Duration::ZERO)
+}
+
+/**
+ * Same as `capture_desktop_background_bytes`, but when nothing has changed yet it may block for up to
+ * `wait` until the desktop behind the rect is updated (DXGI path only). The glass push thread uses this so
+ * a frame is captured the moment DWM presents it, instead of being noticed on the next timer poll.
+ * It can still return the 1-byte signal early (window being dragged, GDI fallback, identical pixels),
+ * so callers must pace themselves and not assume the full wait elapsed.
+ */
+#[cfg(target_os = "windows")]
+pub fn capture_desktop_background_bytes_waiting(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    force_refresh: bool,
+    wait: std::time::Duration,
+) -> Vec<u8> {
     if win32_subclass::IS_WINDOW_MOVING.load(std::sync::atomic::Ordering::SeqCst) && !force_refresh {
         return vec![0x00];
     }
@@ -584,17 +606,14 @@ pub fn capture_desktop_background_bytes(x: i32, y: i32, width: i32, height: i32,
         dxgi_capture::forget_last_dxgi_frame();
     }
 
-    // 1. Try DXGI hardware capture (protected by 60s cooldown latch)
-    match dxgi_capture::capture_dxgi(x, y, width, height) {
+    // 1. Try DXGI hardware capture (protected by a short cooldown latch after failures)
+    match dxgi_capture::capture_dxgi(x, y, width, height, wait) {
         dxgi_capture::DxgiCaptureResult::Unchanged => {
             if force_refresh {
                 match capture_desktop_background_gdi_native(x, y, width, height, true) {
-                    GdiCaptureResult::Captured(actual_len) => {
-                        if let Ok(buf) = GLOBAL_PERSISTENT_BUFFER.lock() {
-                            buf[0..actual_len.min(buf.len())].to_vec()
-                        } else {
-                            vec![0x00]
-                        }
+                    GdiCaptureResult::Captured(bytes) => {
+                        dxgi_capture::clear_forget_last_dxgi_frame();
+                        bytes
                     }
                     _ => vec![0x00],
                 }
@@ -602,13 +621,7 @@ pub fn capture_desktop_background_bytes(x: i32, y: i32, width: i32, height: i32,
                 vec![0x00]
             }
         }
-        dxgi_capture::DxgiCaptureResult::Captured(len) => {
-            if let Ok(buf) = GLOBAL_PERSISTENT_BUFFER.lock() {
-                buf[0..len.min(buf.len())].to_vec()
-            } else {
-                vec![0x00]
-            }
-        }
+        dxgi_capture::DxgiCaptureResult::Captured(bytes) => bytes,
         dxgi_capture::DxgiCaptureResult::OutOfBounds | dxgi_capture::DxgiCaptureResult::Failed => {
             // Anti-congestion valve for GDI fallback:
             // Throttle GDI polling to at most 30 FPS (~33.3ms) unless force_refresh is requested
@@ -627,12 +640,11 @@ pub fn capture_desktop_background_bytes(x: i32, y: i32, width: i32, height: i32,
             // 2. Fallback to GDI CreateDIBSection with 0.5x downsampling and 64-bit sampling hash
             match capture_desktop_background_gdi_native(x, y, width, height, force_refresh) {
                 GdiCaptureResult::Unchanged => vec![0x00],
-                GdiCaptureResult::Captured(actual_len) => {
-                    if let Ok(buf) = GLOBAL_PERSISTENT_BUFFER.lock() {
-                        buf[0..actual_len.min(buf.len())].to_vec()
-                    } else {
-                        vec![0x00]
+                GdiCaptureResult::Captured(bytes) => {
+                    if force_refresh {
+                        dxgi_capture::clear_forget_last_dxgi_frame();
                     }
+                    bytes
                 }
                 GdiCaptureResult::Failed => vec![0x00],
             }
@@ -641,7 +653,14 @@ pub fn capture_desktop_background_bytes(x: i32, y: i32, width: i32, height: i32,
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn capture_desktop_background_bytes(_x: i32, _y: i32, _width: i32, _height: i32, _force_refresh: bool) -> Vec<u8> {
+pub fn capture_desktop_background_bytes_waiting(
+    _x: i32,
+    _y: i32,
+    _width: i32,
+    _height: i32,
+    _force_refresh: bool,
+    _wait: std::time::Duration,
+) -> Vec<u8> {
     vec![0x00]
 }
 
@@ -652,6 +671,13 @@ pub fn capture_desktop_background_bytes(_x: i32, _y: i32, _width: i32, _height: 
 #[tauri::command]
 fn capture_desktop_background(x: i32, y: i32, width: i32, height: i32) -> tauri::ipc::Response {
     let bytes = capture_desktop_background_bytes(x, y, width, height, false);
+    if bytes.len() <= 32 {
+        // No frame for the frontend: the capture lock was busy, or this poll consumed a desktop frame that
+        // did not touch its own rect but may have touched the push thread's. Have the push thread send a
+        // fresh frame so the glass cannot stay stale. While the glass WebSocket is connected this command
+        // only runs once after each drag; the frontend polls it repeatedly only when there is no push thread.
+        GLASS_FORCE_REFRESH.store(true, std::sync::atomic::Ordering::Release);
+    }
     tauri::ipc::Response::new(bytes)
 }
 

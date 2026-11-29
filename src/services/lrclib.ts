@@ -213,9 +213,12 @@ export async function fetchLyrics(trackName: string, artistName: string, duratio
       }
     }
 
-    // 6. Simplified Chinese query if Chinese present
-    const [simpTrack, simpPrimary] = await simplifyTexts([cleanTrack, primaryArtist]);
+    // 6. Simplified Chinese query only when CJK characters are present, avoiding eager OpenCC worker boot on non-Chinese tracks
     if (/[\u4e00-\u9fa5]/.test(cleanTrack) || /[\u4e00-\u9fa5]/.test(primaryArtist)) {
+      const [simpTrack, simpPrimary] = await simplifyTexts([cleanTrack, primaryArtist]);
+      if (signal.aborted) {
+        return null;
+      }
       searchUrls.push(`https://lrclib.net/api/search?q=${encodeURIComponent(`${simpTrack} ${simpPrimary}`.trim())}`);
     }
 
