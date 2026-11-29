@@ -1,6 +1,6 @@
 [package]
 name = "ytm-desktop-lyrics"
-version = "1.2.4"
+version = "1.2.5-beta.1"
 description = "YTM Desktop Lyrics Widget"
 authors = ["Antigravity"]
 edition = "2021"
