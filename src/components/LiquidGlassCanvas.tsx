@@ -493,7 +493,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
   });
   const isCapturingRef = useRef<boolean>(false);
   const hasTextureRef = useRef<boolean>(false);
-  const isMovingRef = useRef<boolean>(false);
   const isDraggingRef = useRef<boolean>(false);
   const dragStartPosRef = useRef<{ x: number; y: number } | null>(null);
   const currentSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -672,6 +671,9 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         }, 3050);
       };
 
+      // Capture time (backend clock) of the frame currently in the texture.
+      let lastAppliedCaptureTs = 0;
+
       // Process incoming binary frame from WebSocket or fallback invoke
       const processBinaryDesktopFrame = (buffer: ArrayBuffer, byteOffset: number, byteLength: number) => {
         // 1-byte UNCHANGED bypass signal (or <= 32 bytes header):
@@ -706,10 +708,13 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         if (capturedTs > 0) {
           const e2eLatency = Date.now() - capturedTs;
           (window as any).__YTM_LAST_LATENCY_MS__ = e2eLatency;
+          // Only the captured position comes from the frame. currentPosRef must never be set from it: the
+          // coordinates are just an echo of an earlier watch rect or command, so a frame that arrives after the
+          // window was dropped would move it back to an old position. The follow-up capture would then use that
+          // position too and, with no further repaint to correct it (paused track, static desktop), the glass
+          // stayed on the wrong part of the background until the next move.
           capturedPosRef.current = { x: winX, y: winY, w: winW, h: winH, padding };
-          if (!isMovingRef.current && !isDraggingRef.current) {
-            currentPosRef.current = { x: winX, y: winY };
-          }
+          lastAppliedCaptureTs = capturedTs;
         }
 
         gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -774,6 +779,16 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           if (byteLength <= 32) {
             return;
           }
+
+          // The reply can be overtaken by a newer pushed frame; uploading it then would bring back old pixels.
+          const pushedTs = pendingFrameRef.current
+            ? new DataView(pendingFrameRef.current).getFloat64(20, true)
+            : lastAppliedCaptureTs;
+          if (isWsConnected && new DataView(buffer, byteOffset, byteLength).getFloat64(20, true) < pushedTs) {
+            return;
+          }
+          // The reply is the newer one: drop the older queued frame, or the next draw would upload it on top.
+          pendingFrameRef.current = null;
 
           processBinaryDesktopFrame(buffer, byteOffset, byteLength);
           wakeRenderLoop();
@@ -1172,10 +1187,9 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           }
         }
 
-        // isMovingRef is deliberately NOT part of this condition: it is only reset in the static branch below,
-        // so including it made any move/resize without a drag-ended event (minimize/restore, programmatic
-        // resize_physical_window when toggling lyrics) keep this loop rendering at display rate forever.
-        // Recent moves are covered by the 150 ms lastMovedTimeRef window instead.
+        // Moves without a drag-ended event (minimize/restore, programmatic resize_physical_window when toggling
+        // lyrics) are covered by the 150 ms lastMovedTimeRef window. Do not use a "moving" flag here: nothing
+        // would reset it after such a move, and this loop would keep rendering at display rate forever.
         const isMoving =
           isDraggingRef.current ||
           now - lastMovedTimeRef.current < 150 ||
@@ -1187,7 +1201,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           requestRender();
           animFrameIdRef.current = requestAnimationFrame(loop);
         } else {
-          isMovingRef.current = false;
           if (needsRedrawRef.current) {
             requestRender();
           }
@@ -1316,7 +1329,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
             targetBlackTransitionRef.current = Math.min(Math.max(maxDist / 35.0, 0.0), 1.0);
           }
         }
-        isMovingRef.current = true;
         lastMovedTimeRef.current = performance.now();
         syncCurrentWatchRect();
         wakeRenderLoop();
@@ -1358,7 +1370,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         isDraggingRef.current = false;
         dragStartPosRef.current = null;
         dragStartSizeRef.current = null;
-        isMovingRef.current = false;
         lastMovedTimeRef.current = 0;
         wakeRenderLoop();
 
