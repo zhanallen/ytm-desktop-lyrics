@@ -266,6 +266,17 @@ const MainWidgetApp: React.FC = () => {
     broadcastStateToSettings();
   }, [isClickThrough]);
 
+  /**
+   * Applies the persisted click-through state to the native window on startup. The window always starts clickable,
+   * so without this the UI showed "locked" after a restart while the mouse still hit the widget. Alt+L or the tray
+   * menu unlocks it. Sent for the unlocked state too, so a page reload cannot leave window and UI out of step.
+   */
+  useEffect(() => {
+    invoke('set_ignore_cursor_events', { ignore: isClickThroughRef.current }).catch((err) => {
+      console.warn('Click-through restore warning:', err);
+    });
+  }, []);
+
   /** Keep show-lyrics ref in sync with state and persist. */
   useEffect(() => {
     showLyricsRef.current = showLyrics;
