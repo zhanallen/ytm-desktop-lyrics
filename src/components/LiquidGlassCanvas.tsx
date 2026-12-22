@@ -493,7 +493,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
   });
   const isCapturingRef = useRef<boolean>(false);
   const hasTextureRef = useRef<boolean>(false);
-  const isMovingRef = useRef<boolean>(false);
   const isDraggingRef = useRef<boolean>(false);
   const dragStartPosRef = useRef<{ x: number; y: number } | null>(null);
   const currentSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -672,6 +671,9 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         }, 3050);
       };
 
+      // Capture time (backend clock) of the frame currently in the texture.
+      let lastAppliedCaptureTs = 0;
+
       // Process incoming binary frame from WebSocket or fallback invoke
       const processBinaryDesktopFrame = (buffer: ArrayBuffer, byteOffset: number, byteLength: number) => {
         // 1-byte UNCHANGED bypass signal (or <= 32 bytes header):
@@ -706,10 +708,13 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         if (capturedTs > 0) {
           const e2eLatency = Date.now() - capturedTs;
           (window as any).__YTM_LAST_LATENCY_MS__ = e2eLatency;
+          // Only the captured position comes from the frame. currentPosRef must never be set from it: the
+          // coordinates are just an echo of an earlier watch rect or command, so a frame that arrives after the
+          // window was dropped would move it back to an old position. The follow-up capture would then use that
+          // position too and, with no further repaint to correct it (paused track, static desktop), the glass
+          // stayed on the wrong part of the background until the next move.
           capturedPosRef.current = { x: winX, y: winY, w: winW, h: winH, padding };
-          if (!isMovingRef.current && !isDraggingRef.current) {
-            currentPosRef.current = { x: winX, y: winY };
-          }
+          lastAppliedCaptureTs = capturedTs;
         }
 
         gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -775,6 +780,16 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
             return;
           }
 
+          // The reply can be overtaken by a newer pushed frame; uploading it then would bring back old pixels.
+          const pushedTs = pendingFrameRef.current
+            ? new DataView(pendingFrameRef.current).getFloat64(20, true)
+            : lastAppliedCaptureTs;
+          if (isWsConnected && new DataView(buffer, byteOffset, byteLength).getFloat64(20, true) < pushedTs) {
+            return;
+          }
+          // The reply is the newer one: drop the older queued frame, or the next draw would upload it on top.
+          pendingFrameRef.current = null;
+
           processBinaryDesktopFrame(buffer, byteOffset, byteLength);
           wakeRenderLoop();
         } catch (err) {
@@ -799,6 +814,12 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
       };
 
       const syncCurrentWatchRect = () => {
+        // While hidden or minimized, keep the backend idle (width 0) even if a move event or a
+        // WebSocket reconnect asks to re-sync; minimizing itself emits a move to (-32000, -32000).
+        if (document.hidden || isWindowMinimized) {
+          sendWatchRect(currentPosRef.current.x, currentPosRef.current.y, 0, 0);
+          return;
+        }
         const dpr = window.devicePixelRatio || 1;
         const physW = Math.max(Math.round((canvas.clientWidth || 300) * dpr), 1);
         const physH = Math.max(Math.round((canvas.clientHeight || 200) * dpr), 1);
@@ -840,6 +861,9 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
               return;
             }
             isWsConnected = true;
+            // The backend now pushes frames, so the invoke-polling fallback loop is no longer needed.
+            // Stopping it avoids a requestAnimationFrame wakeup on every display refresh (measured ~60/s idle).
+            stopCaptureLoop();
             try {
               const pos = await getCurrentWindow().outerPosition();
               if (pos && (pos.x !== 0 || pos.y !== 0)) {
@@ -874,6 +898,8 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           ws.onclose = () => {
             isWsConnected = false;
             glassWs = null;
+            // Push stream is gone: resume invoke polling until the WebSocket reconnects.
+            startCaptureLoop();
             if (isCurrentGLActive && isMounted && !isContextLost) {
               setTimeout(() => {
                 if (isCurrentGLActive && isMounted && !isContextLost && !glassWs) {
@@ -976,7 +1002,8 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
 
       // High-precision VSync-aligned requestAnimationFrame capture scheduler (Adaptive 20 FPS -> 5 FPS)
       const runPrecisionCaptureLoop = (now: number) => {
-        if (!isRunning || !isMounted || isContextLost || document.hidden || isWindowMinimized) {
+        // Fallback polling only: exit while the WebSocket push stream is connected (ws.onclose restarts it).
+        if (!isRunning || !isMounted || isContextLost || document.hidden || isWindowMinimized || isWsConnected) {
           captureRafId = null;
           return;
         }
@@ -1019,7 +1046,7 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
       };
 
       const startCaptureLoop = () => {
-        if (!captureRafId && isRunning && isMounted && !isContextLost && !document.hidden && !isWindowMinimized) {
+        if (!captureRafId && !isWsConnected && isRunning && isMounted && !isContextLost && !document.hidden && !isWindowMinimized) {
           lastCaptureTime = performance.now();
           captureRafId = requestAnimationFrame(runPrecisionCaptureLoop);
         }
@@ -1160,8 +1187,10 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           }
         }
 
+        // Moves without a drag-ended event (minimize/restore, programmatic resize_physical_window when toggling
+        // lyrics) are covered by the 150 ms lastMovedTimeRef window. Do not use a "moving" flag here: nothing
+        // would reset it after such a move, and this loop would keep rendering at display rate forever.
         const isMoving =
-          isMovingRef.current ||
           isDraggingRef.current ||
           now - lastMovedTimeRef.current < 150 ||
           isTransitioning;
@@ -1172,7 +1201,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
           requestRender();
           animFrameIdRef.current = requestAnimationFrame(loop);
         } else {
-          isMovingRef.current = false;
           if (needsRedrawRef.current) {
             requestRender();
           }
@@ -1217,8 +1245,13 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         if (isSuspended) {
           stopLoop();
           stopCaptureLoop();
+          // Tell the backend push thread to idle (it sleeps while the watch width is 0); otherwise it keeps
+          // capturing and sending ~0.7 MB frames that a hidden widget just discards.
+          sendWatchRect(currentPosRef.current.x, currentPosRef.current.y, 0, 0);
           memoryManager.triggerProactiveGc('periodic-idle');
         } else {
+          // Re-arm the push stream with the real window size; DXGI accumulates changes made while hidden.
+          syncCurrentWatchRect();
           wakeRenderLoop();
           startCaptureLoop();
         }
@@ -1296,7 +1329,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
             targetBlackTransitionRef.current = Math.min(Math.max(maxDist / 35.0, 0.0), 1.0);
           }
         }
-        isMovingRef.current = true;
         lastMovedTimeRef.current = performance.now();
         syncCurrentWatchRect();
         wakeRenderLoop();
@@ -1338,7 +1370,6 @@ export const LiquidGlassCanvas: React.FC<LiquidGlassCanvasProps> = React.memo(({
         isDraggingRef.current = false;
         dragStartPosRef.current = null;
         dragStartSizeRef.current = null;
-        isMovingRef.current = false;
         lastMovedTimeRef.current = 0;
         wakeRenderLoop();
 

@@ -11,4 +11,6 @@ export default defineConfig({
     host: '127.0.0.1',
   },
   envPrefix: ['VITE_', 'TAURI_'],
+  // The lyrics text worker lazy-loads opencc-js (code splitting), which needs ES-module worker output.
+  worker: { format: 'es' },
 });
