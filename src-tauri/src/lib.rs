@@ -150,9 +150,9 @@ fn lock_window_height(window: tauri::Window, width: u32, height: u32, is_locked:
     window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(target_width, height))).map_err(|e| e.to_string())
 }
 
+// The screen DC is deliberately not part of the pool: see ScreenDc.
 #[cfg(target_os = "windows")]
 struct GdiCapturePool {
-    hdc_screen: isize,
     hdc_mem: isize,
     hbm: isize,
     default_hbm: isize,
@@ -169,7 +169,6 @@ unsafe impl Send for GdiCapturePool {}
 impl GdiCapturePool {
     fn new() -> Self {
         Self {
-            hdc_screen: 0,
             hdc_mem: 0,
             hbm: 0,
             default_hbm: 0,
@@ -179,13 +178,10 @@ impl GdiCapturePool {
         }
     }
 
-    unsafe fn ensure_capacity(&mut self, width: i32, height: i32) {
+    unsafe fn ensure_capacity(&mut self, hdc_screen: isize, width: i32, height: i32) {
         use windows_sys::Win32::Graphics::Gdi::*;
-        if self.hdc_screen == 0 {
-            self.hdc_screen = GetDC(0 as _) as isize;
-        }
-        if self.hdc_mem == 0 && self.hdc_screen != 0 {
-            self.hdc_mem = CreateCompatibleDC(self.hdc_screen as _) as isize;
+        if self.hdc_mem == 0 && hdc_screen != 0 {
+            self.hdc_mem = CreateCompatibleDC(hdc_screen as _) as isize;
         }
         if width > self.cap_w || height > self.cap_h || self.hbm == 0 {
             // Align dimensions to 64-pixel blocks to minimize GDI bitmap allocations during dynamic resizing
@@ -248,10 +244,33 @@ impl Drop for GdiCapturePool {
                 DeleteDC(self.hdc_mem as _);
                 self.hdc_mem = 0;
             }
-            if self.hdc_screen != 0 {
-                ReleaseDC(0 as _, self.hdc_screen as _);
-                self.hdc_screen = 0;
-            }
+        }
+    }
+}
+
+/// Screen DC held for one capture only.
+/// GetDC(NULL) hands out a DC that belongs to the calling thread and is reclaimed when that thread exits. GDI
+/// captures run on whichever thread asks (each glass WebSocket connection has its own push thread, which ends with
+/// the connection), so a DC kept across captures went stale once the first capturing thread was gone, e.g. after
+/// switching the theme to default and back: invalid, or handed to another thread by the DC cache. BitBlt then failed
+/// (only now and then succeeded) and the glass stopped updating near a screen edge, where GDI replaces DXGI.
+/// Getting and releasing it per capture costs microseconds.
+#[cfg(target_os = "windows")]
+struct ScreenDc(isize);
+
+#[cfg(target_os = "windows")]
+impl ScreenDc {
+    unsafe fn get() -> Option<Self> {
+        let hdc = windows_sys::Win32::Graphics::Gdi::GetDC(0 as _) as isize;
+        if hdc == 0 { None } else { Some(Self(hdc)) }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::ReleaseDC(0 as _, self.0 as _);
         }
     }
 }
@@ -413,9 +432,13 @@ pub fn capture_desktop_background_gdi_native(x: i32, y: i32, width: i32, height:
             *engine_guard = Some(GdiCapturePool::new());
         }
         let pool = engine_guard.as_mut().unwrap();
-        pool.ensure_capacity(tex_w as i32, tex_h as i32);
+        let screen_dc = match ScreenDc::get() {
+            Some(dc) => dc,
+            None => return GdiCaptureResult::Failed,
+        };
+        pool.ensure_capacity(screen_dc.0, tex_w as i32, tex_h as i32);
 
-        if pool.hdc_screen == 0 || pool.hdc_mem == 0 || pool.hbm == 0 || pool.bits_ptr.is_null() {
+        if pool.hdc_mem == 0 || pool.hbm == 0 || pool.bits_ptr.is_null() {
             return GdiCaptureResult::Failed;
         }
 
@@ -432,7 +455,7 @@ pub fn capture_desktop_background_gdi_native(x: i32, y: i32, width: i32, height:
                 dst_y,
                 copy_w,
                 copy_h,
-                pool.hdc_screen as _,
+                screen_dc.0 as _,
                 src_x,
                 src_y,
                 SRCCOPY,
@@ -451,7 +474,7 @@ pub fn capture_desktop_background_gdi_native(x: i32, y: i32, width: i32, height:
                 dst_y_scaled,
                 copy_w_scaled,
                 copy_h_scaled,
-                pool.hdc_screen as _,
+                screen_dc.0 as _,
                 src_x,
                 src_y,
                 copy_w,
